@@ -222,9 +222,17 @@ def parse_release(rel, store):
             if r is None:
                 r = {"id": rec["id"], "t": rec.get("title") or tr.get("title") or "", "lead": [], "cr": [],
                      "ly": [], "pf": [], "al": album, "rid": rid, "ry": None, "rk": 1, "isrc": [],
-                     "w": [], "wid": [], "cyx": None, "src": ["musicbrainz"]}
+                     "w": [], "wid": [], "cyx": None, "src": ["musicbrainz"],
+                     "ald": rel.get("date") or "9999", "alo": []}
                 store["recs"][rec["id"]] = r
                 n += 1
+            else:
+                rd = rel.get("date") or "9999"
+                if rd < r.get("ald", "9999"):
+                    r.setdefault("alo", []).append([r.get("ald", "9999"), r["al"]])
+                    r["al"], r["ald"], r["rid"] = album, rd, rid
+                elif album != r["al"] and len(r.setdefault("alo", [])) < 8 and all(album != a[1] for a in r["alo"]):
+                    r["alo"].append([rd, album])
             for c in rec.get("artist-credit") or tr.get("artist-credit") or []:
                 add_unique(r["lead"], reg(store, c.get("artist")))
             for code in rec.get("isrcs") or []:
@@ -504,7 +512,7 @@ def discogs_pass(store, state, token, ua, deadline):
 
 
 # ----------------------------------------------------------------- export
-def display_names(store):
+def display_names(store, csv_style=False):
     """'Miles Davis (1926–1991)'. Falls back to a short description when there are no dates."""
     ar = store["ar"]
     count = {}
@@ -515,7 +523,9 @@ def display_names(store):
         b, e = a.get("b"), a.get("e")
         extra = ""
         if b or e:
-            if e or a.get("x"):
+            if csv_style:
+                extra = f"{b or '?'}-{e or '?'}" if (e or a.get("x")) else f"{b}-"
+            elif e or a.get("x"):
                 extra = f"{b or '?'}–{e or '?'}"
             elif (a.get("t") or "").lower() == "person":
                 extra = f"b. {b}"
@@ -577,6 +587,87 @@ def export(store, state, complete_flag):
     log(f"Exported {len(recs)} recordings, {len(names)} names.")
 
 
+
+def export_tables(store):
+    """Writes the two-table layout (tracks + credits) as CSV and Excel into the export folder."""
+    import csv
+    os.makedirs("export", exist_ok=True)
+    labels = display_names(store, csv_style=True)
+    ar = store["ar"]
+
+    def life(aid):
+        a = ar.get(aid, {})
+        b, e = a.get("b"), a.get("e")
+        if not (b or e):
+            return ""
+        return f"{b or '?'}-{e or '?'}" if (e or a.get("x")) else f"{b}-"
+
+    first_by_work = {}
+    for r in store["recs"].values():
+        if r["ry"]:
+            for w in r["wid"]:
+                first_by_work[w] = min(first_by_work.get(w, 9999), r["ry"])
+    tcols = ["track_id", "song", "album", "other_albums", "year_recorded", "year_recorded_basis", "year_written",
+             "year_written_status", "year_written_basis", "composer", "lyricist", "performers", "instruments",
+             "vocal_credit", "sources", "notes"]
+    ccols = ["track_id", "song", "album", "year_recorded", "role", "name", "life_dates", "label", "instrument", "source"]
+    tracks, credits = [], []
+    for r in sorted(store["recs"].values(), key=lambda r: (r["ry"] or 9999, r["t"].lower())):
+        cy, status, basis = "", "", ""
+        if r.get("cyx"):
+            cy, status, basis = r["cyx"], "established", "date on the composer relationship in MusicBrainz"
+        else:
+            prox = [first_by_work[w] for w in r["wid"] if w in first_by_work]
+            if prox:
+                cy, status, basis = min(prox), "estimated", "earliest recording year found for this work"
+        srcs = "; ".join("MusicBrainz" if x == "musicbrainz" else "Discogs" for x in r["src"])
+        perf, instr, vocal, sax = [], set(), False, []
+        for p in r["pf"]:
+            perf.append(f"{labels.get(p[0], '?')}, {p[1]}")
+            instr.add(p[1])
+            vocal = vocal or "vocal" in p[1] or "voice" in p[1]
+            if p[1] == "saxophone":
+                sax.append(ar.get(p[0], {}).get("n", "?"))
+        notes = ("saxophone type not specified for: " + ", ".join(sax)) if sax else ""
+        others = "; ".join(t for _, t in sorted(r.get("alo", [])))
+        ry = r["ry"] or ""
+        tracks.append({
+            "track_id": r["id"], "song": r["t"], "album": r["al"], "other_albums": others, "year_recorded": ry,
+            "year_recorded_basis": ("session date" if r["rk"] == 0 else "release year (no session date on file)") if ry else "",
+            "year_written": cy, "year_written_status": status, "year_written_basis": basis,
+            "composer": "; ".join(labels.get(a, "?") for a in r["cr"]),
+            "lyricist": "; ".join(labels.get(a, "?") for a in r["ly"]),
+            "performers": "; ".join(perf), "instruments": "; ".join(sorted(instr)),
+            "vocal_credit": "yes" if vocal else "", "sources": srcs, "notes": notes})
+        base = {"track_id": r["id"], "song": r["t"], "album": r["al"], "year_recorded": ry}
+        for p in r["pf"]:
+            credits.append({**base, "role": "performer", "name": ar.get(p[0], {}).get("n", "?"), "life_dates": life(p[0]),
+                            "label": f"{labels.get(p[0], '?')}, {p[1]}", "instrument": p[1],
+                            "source": "Discogs" if len(p) > 2 else "MusicBrainz"})
+        for role, ids in (("composer", r["cr"]), ("lyricist", r["ly"])):
+            for a in ids:
+                credits.append({**base, "role": role, "name": ar.get(a, {}).get("n", "?"), "life_dates": life(a),
+                                "label": labels.get(a, "?"), "instrument": "", "source": srcs})
+    for name, cols, rows in (("jazz_tracks", tcols, tracks), ("jazz_credits", ccols, credits)):
+        with open(f"export/{name}.csv", "w", newline="", encoding="utf-8-sig") as f:
+            w = csv.DictWriter(f, fieldnames=cols)
+            w.writeheader()
+            w.writerows(rows)
+    try:
+        from openpyxl import Workbook
+        wb = Workbook(write_only=True)
+        for title, cols, rows in (("Tracks", tcols, tracks), ("Credits", ccols, credits)):
+            if len(rows) > 1_048_000:
+                continue
+            ws = wb.create_sheet(title)
+            ws.append(cols)
+            for r in rows:
+                ws.append([r[c] for c in cols])
+        wb.save("export/jazz_dataset.xlsx")
+    except Exception as e:
+        log(f"(Excel file skipped: {e})")
+    log(f"Wrote export/ files: {len(tracks)} tracks, {len(credits)} credit rows.")
+
 # ----------------------------------------------------------------- main
 def main():
     ap = argparse.ArgumentParser()
@@ -636,6 +727,7 @@ def main():
     finally:
         checkpoint(force=True)
     export(store, state, state.get("mb_complete"))
+    export_tables(store)
 
 
 if __name__ == "__main__":
