@@ -191,6 +191,18 @@ def discover(mb, state, deadline, max_pages):
 
 
 # ----------------------------------------------------------------- MusicBrainz parsing
+def reg(store, art):
+    """Remembers an artist by MusicBrainz id (so two people named Bill Evans stay separate)."""
+    if not art or not art.get("id"):
+        return None
+    ent = store["ar"].setdefault(art["id"], {"n": art.get("name") or "?"})
+    if art.get("type") and not ent.get("t"):
+        ent["t"] = art["type"]
+    if art.get("disambiguation") and not ent.get("d"):
+        ent["d"] = art["disambiguation"]
+    return art["id"]
+
+
 def parse_release(rel, store):
     """Turns one MusicBrainz release (with credits) into recording records. Returns #recordings."""
     rid = rel.get("id")
@@ -214,19 +226,19 @@ def parse_release(rel, store):
                 store["recs"][rec["id"]] = r
                 n += 1
             for c in rec.get("artist-credit") or tr.get("artist-credit") or []:
-                add_unique(r["lead"], (c.get("artist") or {}).get("name") or c.get("name"))
+                add_unique(r["lead"], reg(store, c.get("artist")))
             for code in rec.get("isrcs") or []:
                 add_unique(r["isrc"], code)
             dates = []
             for x in rec.get("relations") or []:
                 typ, tt = x.get("type"), x.get("target-type")
                 if tt == "artist" and typ in PERF_TYPES and x.get("artist"):
-                    name = x["artist"].get("name")
+                    aid = reg(store, x["artist"])
                     attrs = [a for a in (x.get("attributes") or []) if a.lower() not in MODIFIER_ATTRS]
                     roles = attrs if (attrs and typ in ("instrument", "performer", "vocal")) else [DEFAULT_ROLE.get(typ, typ)]
                     for role in roles:
-                        e = [name, role.lower()]
-                        if e not in r["pf"]:
+                        e = [aid, role.lower()]
+                        if aid and e not in r["pf"]:
                             r["pf"].append(e)
                 elif tt == "work" and typ == "performance" and x.get("work"):
                     w = x["work"]
@@ -235,11 +247,11 @@ def parse_release(rel, store):
                     for wr in w.get("relations") or []:
                         if wr.get("target-type") != "artist" or not wr.get("artist"):
                             continue
-                        wt, nm = wr.get("type"), wr["artist"].get("name")
+                        wt, aid = wr.get("type"), reg(store, wr["artist"])
                         if wt in ("composer", "writer"):
-                            add_unique(r["cr"], nm)
+                            add_unique(r["cr"], aid)
                         elif wt == "lyricist":
-                            add_unique(r["ly"], nm)
+                            add_unique(r["ly"], aid)
                         else:
                             continue
                         by = year_of(wr.get("begin"))
@@ -258,6 +270,40 @@ def parse_release(rel, store):
             tracks.append([rec["id"], rec.get("title") or tr.get("title") or ""])
     store["rels"][rid] = {"t": album, "a": " / ".join(n for n in rel_artists if n), "y": rel_year, "tr": tracks}
     return n
+
+
+def fetch_details(mb, store, deadline):
+    """Looks up birth/death (or formed/ended) years so people with the same name can be told apart."""
+    ar = store["ar"]
+    todo = [i for i, a in ar.items() if not a.get("got") and not i.startswith("dg:")]
+    log(f"Step 2b: looking up life dates for {len(todo)} people ...")
+    fails = 0
+    for k in range(0, len(todo), 40):
+        chunk = todo[k:k + 40]
+        try:
+            j = mb.get("artist", {"query": "arid:(" + " OR ".join(chunk) + ")", "limit": 100, "fmt": "json"}, deadline)
+        except Failed:
+            fails += 1
+            if fails >= 5:
+                break
+            continue
+        if j is None:
+            continue
+        fails = 0
+        seen = set()
+        for a in j.get("artists") or []:
+            ent = ar.get(a.get("id"))
+            if not ent:
+                continue
+            ls = a.get("life-span") or {}
+            ent["b"], ent["e"], ent["x"] = year_of(ls.get("begin")), year_of(ls.get("end")), bool(ls.get("ended"))
+            ent["d"] = a.get("disambiguation") or ent.get("d", "")
+            ent["t"] = a.get("type") or ent.get("t")
+            ent["got"] = 1
+            seen.add(a["id"])
+        for i in chunk:
+            ar[i]["got"] = 1
+        log(f"  life dates: {k + len(chunk)} of {len(todo)}")
 
 
 RELEASE_INC = ("recordings+artist-credits+isrcs+artist-rels+place-rels+work-rels"
@@ -363,7 +409,7 @@ def positions_for(spec, positions):
     return out
 
 
-def apply_discogs(store, rel, d):
+def apply_discogs(store, rel, d, byname):
     tracklist = [t for t in d.get("tracklist") or [] if t.get("type_", "track") == "track"]
     positions = [(t.get("position") or "").strip() for t in tracklist]
     ours = {norm(title): rid for rid, title in rel["tr"]}
@@ -379,9 +425,20 @@ def apply_discogs(store, rel, d):
         if not rid or rid not in store["recs"]:
             continue
         r = store["recs"][rid]
-        have_pf = {(norm(p[0]), norm(p[1])) for p in r["pf"]}
-        have_cr = {norm(n) for n in r["cr"]}
-        have_ly = {norm(n) for n in r["ly"]}
+        on_record = set(r["lead"]) | {p[0] for p in r["pf"]} | set(r["cr"]) | set(r["ly"])
+
+        def pid(name):
+            ids = byname.get(norm(name), [])
+            if len(ids) > 1:
+                ids = [x for x in ids if x in on_record]
+            if len(ids) == 1:
+                return ids[0]
+            key = "dg:" + norm(name)
+            store["ar"].setdefault(key, {"n": name, "got": 1})
+            return key
+
+        have_pf = {(p[0], norm(p[1])) for p in r["pf"]}
+        have_cr, have_ly = set(r["cr"]), set(r["ly"])
         added = False
         for x in credits[i]:
             name, role = clean_name(x.get("name")), (x.get("role") or "").strip()
@@ -392,14 +449,17 @@ def apply_discogs(store, rel, d):
                 if not part:
                     continue
                 if LYRICS.search(part):
-                    if norm(name) not in have_ly:
-                        r["ly"].append(name); have_ly.add(norm(name)); added = True
+                    a = pid(name)
+                    if a not in have_ly:
+                        r["ly"].append(a); have_ly.add(a); added = True
                 elif WRITER.search(part):
-                    if norm(name) not in have_cr:
-                        r["cr"].append(name); have_cr.add(norm(name)); added = True
+                    a = pid(name)
+                    if a not in have_cr:
+                        r["cr"].append(a); have_cr.add(a); added = True
                 elif INSTR.search(part) and not re.search(r"arrang|produc|engineer|master|mix|liner", part):
-                    if (norm(name), norm(part)) not in have_pf:
-                        r["pf"].append([name, part, "discogs"]); have_pf.add((norm(name), norm(part))); added = True
+                    a = pid(name)
+                    if (a, norm(part)) not in have_pf:
+                        r["pf"].append([a, part, "discogs"]); have_pf.add((a, norm(part))); added = True
         if added:
             add_unique(r["src"], "discogs")
             touched += 1
@@ -409,6 +469,10 @@ def apply_discogs(store, rel, d):
 def discogs_pass(store, state, token, ua, deadline):
     dg = Client(DISCOGS_BASE, ua, 1.1, {"Authorization": f"Discogs token={token}"})
     done = set(state["dg_done"])
+    byname = {}
+    for aid, a in store["ar"].items():
+        if not aid.startswith("dg:"):
+            byname.setdefault(norm(a["n"]), []).append(aid)
     todo = [rid for rid in store["rels"] if rid not in done]
     log(f"Step 3: asking Discogs about {len(todo)} releases ...")
     fails = 0
@@ -426,7 +490,7 @@ def discogs_pass(store, state, token, ua, deadline):
             if match:
                 d = dg.get(f"releases/{match['id']}", None, deadline)
                 if d:
-                    k = apply_discogs(store, rel, d)
+                    k = apply_discogs(store, rel, d, byname)
                     log(f"  {rel['t'][:60]}: Discogs added credits to {k} tracks")
             fails = 0
         except Failed:
@@ -440,14 +504,45 @@ def discogs_pass(store, state, token, ua, deadline):
 
 
 # ----------------------------------------------------------------- export
+def display_names(store):
+    """'Miles Davis (1926–1991)'. Falls back to a short description when there are no dates."""
+    ar = store["ar"]
+    count = {}
+    for a in ar.values():
+        count[norm(a["n"])] = count.get(norm(a["n"]), 0) + 1
+    out = {}
+    for aid, a in ar.items():
+        b, e = a.get("b"), a.get("e")
+        extra = ""
+        if b or e:
+            if e or a.get("x"):
+                extra = f"{b or '?'}–{e or '?'}"
+            elif (a.get("t") or "").lower() == "person":
+                extra = f"b. {b}"
+            else:
+                extra = f"{b}–"
+        elif a.get("d") and count[norm(a["n"])] > 1:
+            extra = a["d"]
+        out[aid] = f"{a['n']} ({extra})" if extra else a["n"]
+    seen = {}
+    for aid, lab in out.items():
+        seen.setdefault(lab, []).append(aid)
+    for lab, ids in seen.items():
+        if len(ids) > 1:  # still ambiguous: add a short code
+            for aid in ids:
+                out[aid] = f"{ar[aid]['n']} ({(out[aid][len(ar[aid]['n']) + 2:-1] + ', ') if out[aid] != ar[aid]['n'] else ''}id {aid[:4]})"
+    return out
+
+
 def export(store, state, complete_flag):
+    labels = display_names(store)
     names, index = [], {}
 
-    def nid(n):
-        if n not in index:
-            index[n] = len(names)
-            names.append(n)
-        return index[n]
+    def nid(aid):
+        if aid not in index:
+            index[aid] = len(names)
+            names.append(labels.get(aid, "?"))
+        return index[aid]
 
     first_by_work = {}
     for r in store["recs"].values():
@@ -501,8 +596,15 @@ def main():
     for k, v in {"artists": [], "discovered": False, "artist_done": [], "rel_done": [], "dg_done": []}.items():
         state.setdefault(k, v)
     store = load_gz(STORE_PATH, {})
+    if store.get("v") != 2:  # older data kept names only; start collecting again with people tracked by id
+        if store.get("recs"):
+            log("Data format changed: collecting again from the start (the artist list is kept).")
+        store = {"v": 2}
+        state["artist_done"], state["rel_done"], state["dg_done"] = [], [], []
+        state.pop("mb_complete", None)
     store.setdefault("recs", {})
     store.setdefault("rels", {})
+    store.setdefault("ar", {})
 
     last_save = [time.time()]
 
@@ -516,11 +618,16 @@ def main():
     state["_cp"] = checkpoint
     mb = Client(MB_BASE, ua, 1.1)
     mb_end = start + (args.minutes * 60 * 0.75 if token else args.minutes * 60)
+    reserve = min(900, (mb_end - start) * 0.2)  # time kept for the life-dates step
     try:
         discover(mb, state, mb_end, args.pages)
-        crawl(mb, store, state, mb_end, args.max_artists, checkpoint)
+        crawl(mb, store, state, mb_end - reserve, args.max_artists, checkpoint)
     except TimeUp:
-        log("Time budget for MusicBrainz reached; progress is saved, the next run continues.")
+        log("Time budget for crawling reached; progress is saved, the next run continues.")
+    try:
+        fetch_details(mb, store, mb_end)
+    except TimeUp:
+        log("Time budget for life dates reached; the next run continues.")
     try:
         if token and not args.max_artists:
             discogs_pass(store, state, token, ua, end)
