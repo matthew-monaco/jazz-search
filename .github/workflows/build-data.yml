@@ -1,0 +1,46 @@
+name: Build jazz data
+
+on:
+  workflow_dispatch:
+    inputs:
+      quick_test:
+        description: "Quick test (only a few artists, about 10 minutes)"
+        type: boolean
+        default: false
+  schedule:
+    - cron: "17 3 * * *"
+
+permissions:
+  contents: write
+  pages: write
+
+concurrency:
+  group: build-data
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests
+      - name: Collect jazz data
+        env:
+          DISCOGS_TOKEN: ${{ secrets.DISCOGS_TOKEN }}
+        run: python build_data.py ${{ github.event.inputs.quick_test == 'true' && '--max-artists 8 --minutes 20' || '--minutes 325' }}
+      - name: Save results
+        run: |
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git add data
+          git diff --cached --quiet || git commit -m "Update jazz data"
+          git pull --rebase
+          git push
+      - name: Refresh website
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X POST repos/${{ github.repository }}/pages/builds || true
