@@ -27,7 +27,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install requests
+      - run: pip install requests openpyxl
       - name: Collect jazz data
         env:
           DISCOGS_TOKEN: ${{ secrets.DISCOGS_TOKEN }}
@@ -40,6 +40,14 @@ jobs:
           git diff --cached --quiet || git commit -m "Update jazz data"
           git pull --rebase
           git push
+      - name: Keep the spreadsheet files for download
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jazz-spreadsheets
+          path: export/
+          retention-days: 30
+          if-no-files-found: ignore
       - name: Refresh website
         env:
           GH_TOKEN: ${{ github.token }}
