@@ -21,7 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import requests
 
-MARKET = "FR"          # country whose Spotify catalogue is checked. Change to e.g. "US" if you prefer.
+MARKET = "US"          # Spotify catalogue used for matching. The US catalogue is the largest, so it finds the most tracks.
 MATCHER_VERSION = 1    # bump this number to make everything be matched again
 DATA_PATH = "data/jazz.json.gz"
 OUT_PATH = "data/spotify.json.gz"
