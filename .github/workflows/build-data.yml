@@ -1,6 +1,11 @@
 name: Build jazz data
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - "build_data.py"
+      - ".github/workflows/build-data.yml"
   workflow_dispatch:
     inputs:
       quick_test:
