@@ -12,6 +12,7 @@ on:
         description: "Quick test (only a few artists, about 10 minutes)"
         type: boolean
         default: false
+  # Each run resumes from data/state.json.gz and appends newly discovered MB records.
   schedule:
     - cron: "17 */2 * * *"
 
