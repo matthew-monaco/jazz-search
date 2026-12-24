@@ -8,7 +8,7 @@ on:
         type: boolean
         default: false
   schedule:
-    - cron: "17 3 * * *"
+    - cron: "17 */2 * * *"
 
 permissions:
   contents: write
@@ -31,7 +31,7 @@ jobs:
       - name: Collect jazz data
         env:
           DISCOGS_TOKEN: ${{ secrets.DISCOGS_TOKEN }}
-        run: python build_data.py ${{ github.event.inputs.quick_test == 'true' && '--max-artists 8 --minutes 20' || '--minutes 325' }}
+        run: python build_data.py ${{ github.event.inputs.quick_test == 'true' && '--max-artists 8 --minutes 20' || '--minutes 65' }}
       - name: Save results
         run: |
           git config user.name "github-actions"
